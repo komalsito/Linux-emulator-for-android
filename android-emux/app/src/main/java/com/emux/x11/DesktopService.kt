@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.util.Log
 import com.emux.core.RootManager
 import com.emux.terminal.TerminalSession
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.DataInputStream
@@ -51,7 +53,14 @@ import kotlin.math.min
 class DesktopService(
     private val ctx: Context,
     private val root: RootManager,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    // v0.2.143: an uncaught throw in ANY desktop coroutine used to reach the
+    // process-wide handler and kill the whole app - terminal sessions
+    // included - for what is at worst a dead capture loop (the watchdogs
+    // restart those). Log it and let the session's own recovery run.
+    private val scope: CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            runCatching { com.emux.EmuXLog.e("desktop coroutine failed (contained)", e) }
+        }),
 ) {
     companion object {
         private const val TAG = "EmuXDesktop"
@@ -391,8 +400,19 @@ class DesktopService(
                 val mb = raf.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, len)
                 val head = ByteArray(minOf(len, 65_536L).toInt())
                 mb.duplicate().get(head)
-                val hd = xwdHeaderOf(head, head.size) ?: return@runCatching false
-                if (hd.w != w || hd.h != h || hd.bpp != pxB * 8 || !hd.le || hd.bpl < w * pxB)
+                // v0.2.143: TWO bugs kept this map from EVER opening, so every
+                // damage band since v0.2.106 crossed the proot socket instead:
+                //  1. the header parse validated the pixel extent against the
+                //     64 KB `head` slice, and a real screen file is megabytes
+                //     (the parse returned null on every device);
+                //  2. `!hd.le` tested the HEADER byte order - Xvfb always writes
+                //     a big-endian header (vfbWriteXWDFileHeader swaps it on
+                //     little-endian hosts, measured against a real Xvfb), so
+                //     even a good parse failed here. The pixels' own order is
+                //     the XWD byte_order field (LSBFirst = 0), which is what
+                //     fbRegion and the band differ actually depend on.
+                val hd = xwdHeaderOf(head, head.size, len) ?: return@runCatching false
+                if (hd.w != w || hd.h != h || hd.bpp != pxB * 8 || !hd.pixLsb || hd.bpl < w * pxB)
                     return@runCatching false
                 if (hd.off.toLong() + hd.bpl.toLong() * h > len) return@runCatching false
                 fbMapOff = hd.off; fbMapBpl = hd.bpl; fbMapW = w; fbMapH = h; fbMapB = pxB
@@ -1304,6 +1324,14 @@ class DesktopService(
         // v0.2.84: proof clocks + the band-diff mirror die with the session.
         nativeProofAtMs = 0L; lastSourceProofAtMs = 0L; diffSkips = 0
         invalidatePrevRaw()
+        // v0.2.143: ...and so does the picture. The reused bitmap kept the
+        // previous session's photograph wherever the new server's first frames
+        // are black (black bands diff clean against the zeroed mirror and are
+        // never uploaded), so dead windows showed through the new desktop.
+        // A fresh bitmap is blank, which is exactly what the zeroed mirror
+        // claims. frameId restarts too: "post-frame" must mean THIS session.
+        synchronized(frameLock) { reusable = null; currentFrame = null }
+        frameId = 0
         state.value = State.STARTING_X
         scope.launch {
             try {
@@ -1681,6 +1709,8 @@ class DesktopService(
                         "first; field vc169 died that way every session)")
                 else if (lmkRaised + lmkProtected > 0) noteInfo(
                     "LMK bias applied: $lmkRaised desktop procs raised, $lmkProtected terminal procs protected")
+                // v0.2.143: the limit that actually kills desktops on Android 12+.
+                runCatching { noteInfo("android: " + com.emux.core.PhantomProcs.statusLine(ctx)) }
                 desktopStartUpTicks = runCatching {
                     (java.io.File("/proc/uptime").readText().trim().split(" ")[0].toDouble() * 100).toLong() - 50
                 }.getOrDefault(Long.MAX_VALUE)
@@ -1751,9 +1781,19 @@ class DesktopService(
                 // v0.1.18 BUGFIX #6: if the X server session dies (launcher exec
                 // failed, su denied, Xvfb crashed), say so immediately instead of
                 // leaving a black pane with no explanation.
+                // v0.2.143: ONE WATCHER PER X SESSION. This used to collect the
+                // FIRST session's state only, so after one respawn the
+                // replacement had no watcher: its death (Firefox opened again)
+                // respawned nothing and the desktop stayed dead. Each respawn
+                // now arms a watcher for the session it starts. The death of a
+                // session that is no longer current, or one after stop()
+                // (IDLE), is a deliberate teardown - it used to end in ERROR
+                // with a postmortem dumped into the Terminal on every restart.
+                fun watchX(s: TerminalSession) {
                 scope.launch {
-                    xSession?.state?.collect { st ->
-                        if (st == TerminalSession.State.DEAD && state.value != State.ERROR) {
+                    s.state.first { it == TerminalSession.State.DEAD }
+                    run {
+                        if (xSession === s && state.value != State.IDLE && state.value != State.ERROR) {
                             // v0.2.7 FIELD FIX (the rc=137 murder loop): emux-x11
                             // is a LAUNCHER, not a daemon - it backgrounds Xvfb
                             // and the WM, then EXITS 0 by design. This watcher
@@ -1768,10 +1808,10 @@ class DesktopService(
                             // /tmp/emux_attempts each cycle. Clean exit =
                             // success: daemons are detached, keep them, keep
                             // the capture, respawn nothing.
-                            if (xSession?.exitCode == 0) {
+                            if (s.exitCode == 0) {
                                 com.emux.EmuXLog.i("desktop: x11 launcher exited 0 (daemons detached) - not respawning")
                                 noteInfo("x11 launcher exited cleanly - X/WM daemons detached, session continues")
-                                return@collect
+                                return@launch
                             }
                             // v0.2.77 FIELD FIX (the pane wall of post-mortem):
                             // the mailbox round proved frames can be flowing
@@ -1794,15 +1834,16 @@ class DesktopService(
                                     java.io.File(rootfs, "tmp/.X11-unix/X$displayNum").exists()
                                 if (srvAlive) {
                                     noteInfo(
-                                        "v0.2.77: x11 launcher exited rc=${xSession?.exitCode} AFTER frames with the " +
+                                        "v0.2.77: x11 launcher exited rc=${s.exitCode} AFTER frames with the " +
                                             "server still alive - daemons detached, session continues")
-                                    return@collect
+                                    return@launch
                                 }
                                 if (xRespawns < 3 && state.value != State.IDLE) {
                                     xRespawns++
                                     noteInfo(
-                                        "v0.2.77: x11 server died AFTER frame $frameId (rc=${xSession?.exitCode}) - " +
+                                        "v0.2.77: x11 server died AFTER frame $frameId (rc=${s.exitCode}) - " +
                                             "respawning the whole X session (#$xRespawns)")
+                                    notePhantomKill("rc=${s.exitCode}")   // v0.2.143
                                     kotlinx.coroutines.delay(2_000)
                                     // v0.2.141: rotate the desktop id BEFORE
                                     // the sweep, so killDesktopGuests() pass 1
@@ -1820,7 +1861,8 @@ class DesktopService(
                                     runCatching { killDesktopGuests() }
                                     xSession = TerminalSession(9001 + xRespawns, ctx, root, cmd).also { it.start() }
                                     pumpDiag("x11", xSession!!)
-                                    return@collect
+                                    watchX(xSession!!)   // v0.2.143: the replacement gets its own watcher
+                                    return@launch
                                 }
                             }
                             // v0.1.79: a PRE-FRAME death is often transient - the
@@ -1852,7 +1894,8 @@ class DesktopService(
                                 runCatching { killDesktopGuests() }
                                 xSession = TerminalSession(9001 + xRespawns, ctx, root, cmd).also { it.start() }
                                 pumpDiag("x11", xSession!!)
-                                return@collect
+                                watchX(xSession!!)   // v0.2.143: the replacement gets its own watcher
+                                return@launch
                             }
                             // v0.1.43: include the captured session output tails
                             // (painted on the pane) — "exited code 0" alone gave
@@ -1896,12 +1939,14 @@ class DesktopService(
                             noteInfo(pm)
                             dumpDiagBundleToTerminal()   // v0.2.22: mirror to Terminal
                             setError(
-                                ("X server exited (code ${xSession?.exitCode}). " + tails +
+                                ("X server exited (code ${s.exitCode}). " + tails +
                                     if (xlog.isNotBlank()) " || xvfb.log: $xlog" else "").take(500))
                             state.value = State.ERROR
                         }
                     }
                 }
+                }
+                xSession?.let { watchX(it) }
 
 
                 // 1) Open our frame listener BEFORE starting capture so no frames lost.
@@ -2606,6 +2651,35 @@ class DesktopService(
     }
 
     /**
+     * v0.2.143: a desktop that dies AFTER frames, on Android 12+ with the
+     * child-process limit still on, was almost certainly killed by Android
+     * (see core/PhantomProcs) - typically right after opening Firefox. Name
+     * it once per minute, in the history and as a toast, with where the fix
+     * lives; the respawn below still runs either way.
+     */
+    @Volatile private var phantomNotedAtMs = 0L
+    private fun notePhantomKill(detail: String) {
+        if (!com.emux.core.PhantomProcs.mayKill(ctx)) return
+        val now = System.currentTimeMillis()
+        if (now - phantomNotedAtMs < 60_000L) return
+        phantomNotedAtMs = now
+        noteInfo(
+            "desktop killed ($detail) - most likely Android's child-process limit: Android 12+ " +
+                "kills app child processes past 32 in total, oldest first, and a desktop plus " +
+                "Firefox goes past it. One-time fix: EmuX Settings > Android child-process limit")
+        runCatching {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching {
+                    android.widget.Toast.makeText(ctx,
+                        "Android stopped the Linux desktop (too many processes). " +
+                            "Settings > Android child-process limit has the one-time fix.",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    /**
      * v0.1.54 FIELD FIX (desktop "exit 1" then EADDRINUSE on reopen):
      * proot guests are DETACHED, not killed, when their tracer (our process or
      * the wrapper shell) dies - so a closed desktop tab / killed app left Xvfb
@@ -3139,9 +3213,17 @@ class DesktopService(
     private fun ensureBitmap(w: Int, h: Int, trueColor: Boolean = pxB == 4) {
         // v0.2.109: ARGB_8888 for a true-color session - a 24-bit desktop
         // squeezed into an RGB_565 bitmap would band exactly like before.
-        val cfg = if (trueColor) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         synchronized(frameLock) {
-            if (reusable == null || reusable!!.width != w || reusable!!.height != h || reusable!!.config != cfg) {
+            val cur = reusable
+            // v0.2.143: never DOWNGRADE a same-size true-color frame to 565. An
+            // ARGB_8888 bitmap shows 565 content exactly, while swapping
+            // bitmaps throws away the picture (a fresh bitmap is blank) - a
+            // 565 fallback source painting into a 24-bit session used to
+            // flip formats back and forth, a black flash each way.
+            val keepArgb = !trueColor && cur != null && cur.width == w && cur.height == h &&
+                cur.config == Bitmap.Config.ARGB_8888
+            val cfg = if (trueColor || keepArgb) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+            if (cur == null || cur.width != w || cur.height != h || cur.config != cfg) {
                 reusable = TiledFrame(w, h, cfg)
                 prevRaw = null   // a new bitmap is blank: the mirror must not claim otherwise
             }
@@ -3199,15 +3281,19 @@ class DesktopService(
      */
     private fun diffUpload(fx: Int, fy: Int, w: Int, rows: Int,
                            raw: ByteArray, off0: Int, bmpW: Int, bmpH: Int, pb: Int = 2): Int {
-        val bmp = currentFrame ?: return 0
-        val prev = ensurePrevRaw(bmpW, bmpH, pb)
-        var px = diffPx
-        val need = bmpW * RAW_BAND
-        if (px == null || px.size < need) { px = IntArray(need); diffPx = px }
         val lut = X11Client.RGB565_TO_ARGB
         var uploaded = 0
         var r = 0
         synchronized(frameLock) {
+            // v0.2.143: frame, mirror and scratch are taken UNDER the lock. The
+            // mailbox reader and the native loop both paint (startup, fallback),
+            // and resolving these outside it let one thread re-size the mirror
+            // or swap the frame between the other's lookup and its upload.
+            val bmp = currentFrame ?: return 0
+            val prev = ensurePrevRaw(bmpW, bmpH, pb)
+            var px = diffPx
+            val need = bmpW * RAW_BAND
+            if (px == null || px.size < need) { px = IntArray(need); diffPx = px }
             while (r < rows) {
                 val sliceRows = minOf(RAW_BAND, rows - r)
                 val len = sliceRows * w * pb
@@ -3439,19 +3525,7 @@ class DesktopService(
                         }.getOrDefault(-1)
                         if (got == wi) {
                             lastSourceProofAtMs = System.currentTimeMillis()
-                            val hd = xwdHeaderOf(buf, got)
-                            if (hd != null && hd.bpp == 16 && hd.le && hd.bpl == hd.w * 2 &&
-                                got >= hd.off + hd.w * hd.h * 2) {
-                                // fast path: contiguous RGB565 LE, straight
-                                // into the band differ. (A torn read - Xvfb
-                                // redrawing mid-read - shows for one tick and
-                                // the next read heals it; the old xwd chain
-                                // had the same race with a 100x bigger window.)
-                                paintRawFrame(hd.w, hd.h, buf, hd.off, "fbdir")
-                            } else {
-                                val dec = decodeXwdToFrame(buf.copyOf(got))
-                                if (dec != null) paintMail(dec.first, dec.second, dec.third, "fbdir")
-                            }
+                            paintXwdBuffer(buf, got, "fbdir")
                         }
                     }
                 }
@@ -3474,16 +3548,7 @@ class DesktopService(
                 if (xm > 0 && xm != xwdMod && xwd.length() > 104) {
                     xwdMod = xm
                     val bytes = runCatching { xwd.readBytes() }.getOrNull()
-                    if (bytes != null) {
-                        val hd = xwdHeaderOf(bytes)
-                        if (hd != null && hd.bpp == 16 && hd.le && hd.bpl == hd.w * 2 &&
-                            bytes.size >= hd.off + hd.w * hd.h * 2) {
-                            paintRawFrame(hd.w, hd.h, bytes, hd.off, "fbmail")
-                        } else {
-                            val dec = decodeXwdToFrame(bytes)
-                            if (dec != null) paintMail(dec.first, dec.second, dec.third, "fbmail")
-                        }
-                    }
+                    if (bytes != null) paintXwdBuffer(bytes, bytes.size, "fbmail")
                 }
                 kotlinx.coroutines.delay(150)
             }
@@ -3491,17 +3556,50 @@ class DesktopService(
     }
 
     /**
+     * v0.2.143: paint one XWD dump ([size] valid bytes of [b]) - the -fbdir
+     * screen file or an emux-fbmail drop - through the cheapest correct path.
+     *
+     * THE GREEN-THEN-BLACK STARTUP. This reader paints the first frames of a
+     * session, before native capture connects - and it used to pick the
+     * bitmap format from [pxB], the NATIVE pipeline's depth, which is still
+     * the default 2 (RGB565) on the first desktop open of a process. A
+     * true-color desktop therefore landed in an RGB_565 bitmap (dark greys
+     * quantise to green/magenta casts: the "green shades"), and the moment
+     * native connected at depth 24 it swapped in a brand-new, blank
+     * ARGB_8888 bitmap (the black screen) and repainted it band by band over
+     * the socket. The source's OWN depth now decides the format, and both
+     * 16- and 32-bpp LSB dumps go through the band differ with the same
+     * mirror layout native uses - so native's first sweep diffs clean
+     * against what is already on screen instead of starting from black.
+     */
+    private fun paintXwdBuffer(b: ByteArray, size: Int, mode: String) {
+        val hd = xwdHeaderOf(b, size) ?: return
+        val pb = hd.bpp / 8
+        if (hd.pixLsb && hd.packed && (pb == 2 || pb == 4) &&
+            size.toLong() >= hd.off.toLong() + hd.w.toLong() * hd.h * pb) {
+            // fast path: contiguous LSB pixels straight into the band differ.
+            // (A torn read - Xvfb redrawing mid-read - shows for one tick and
+            // the next read heals it.)
+            paintRawFrame(hd.w, hd.h, b, hd.off, mode, pb)
+        } else {
+            val dec = decodeXwdToFrame(b, size)
+            if (dec != null) paintMail(dec.first, dec.second, dec.third, mode, hd.depth > 16)
+        }
+    }
+
+    /**
      * v0.2.84: paint one raw RGB565 LE full frame (pixels at raw[off0],
-     * row-contiguous) through the band-diff painter. Shared by every mailbox
+     * row-contiguous; v0.2.143: XRGB8888 LE when [pb] is 4, into an
+     * ARGB_8888 bitmap) through the band-diff painter. Shared by every mailbox
      * source: the -fbdir screen file, emux_frame.rgb and 16-bpp emux_fb.xwd
      * dumps. A frame in which nothing changed is skipped ENTIRELY: no
      * conversion, no setPixels, no frameId++, no invalidate.
      */
-    private fun paintRawFrame(w: Int, h: Int, raw: ByteArray, off0: Int, mode: String) {
+    private fun paintRawFrame(w: Int, h: Int, raw: ByteArray, off0: Int, mode: String, pb: Int = 2) {
         lastSourceProofAtMs = System.currentTimeMillis()
         if (w <= 0 || h <= 0) return
-        ensureBitmap(w, h)
-        val n = diffUpload(0, 0, w, h, raw, off0, w, h)
+        ensureBitmap(w, h, pb == 4)
+        val n = diffUpload(0, 0, w, h, raw, off0, w, h, pb)
         if (n == 0) return
         fbFrames++
         if (captureMode != mode) {
@@ -3518,10 +3616,10 @@ class DesktopService(
         frameCallback?.invoke()
     }
 
-    private fun paintMail(w: Int, h: Int, px: IntArray, mode: String) {
+    private fun paintMail(w: Int, h: Int, px: IntArray, mode: String, trueColor: Boolean = pxB == 4) {
         lastSourceProofAtMs = System.currentTimeMillis()
         synchronized(frameLock) {
-            ensureBitmap(w, h)
+            ensureBitmap(w, h, trueColor)
             currentFrame?.setPixels(px, 0, w, 0, 0, w, h)
         }
         // v0.2.84: the generic IntArray path does not maintain the byte
@@ -3542,7 +3640,15 @@ class DesktopService(
 
     /** The XWD header fields the readers need; [le] is the HEADER endianness. */
     private class XwdHdr(val le: Boolean, val w: Int, val h: Int, val off: Int,
-                         val bpl: Int, val bpp: Int, val depth: Int, val byteOrder: Int)
+                         val bpl: Int, val bpp: Int, val depth: Int, val byteOrder: Int) {
+        /** v0.2.143: the PIXELS are least-significant byte first (XWD
+         *  byte_order LSBFirst). This - not [le] - is what the raw RGB565 /
+         *  XRGB8888 fast paths need: Xvfb's -fbdir file has a big-endian
+         *  header around little-endian pixels. */
+        val pixLsb: Boolean get() = byteOrder == 0
+        /** Rows are contiguous (no stride padding) at [bpp]. */
+        val packed: Boolean get() = bpl == w * (bpp / 8)
+    }
 
     /**
      * Parse an XWD header — `xwd -root` dumps AND Xvfb's -fbdir screen files
@@ -3554,7 +3660,10 @@ class DesktopService(
      * since v0.2.75 (this xwd writes a big-endian header while its image
      * byte_order field says LSBFirst).
      */
-    private fun xwdHeaderOf(b: ByteArray, size: Int = b.size): XwdHdr? {
+    private fun xwdHeaderOf(b: ByteArray, size: Int = b.size, avail: Long = size.toLong()): XwdHdr? {
+        // [size] = valid bytes in [b] (the header is read from these);
+        // [avail] = bytes in the whole file, which the pixel extent is checked
+        // against (v0.2.143: openFbMap passes only a 64 KB head slice).
         if (size < 104) return null
         val leO = listOf(java.nio.ByteOrder.BIG_ENDIAN, java.nio.ByteOrder.LITTLE_ENDIAN)
             .firstOrNull { o ->
@@ -3570,8 +3679,9 @@ class DesktopService(
         val ncolors = bb.getInt(76)
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || depth == 0) return null
         if (bpp != 16 && bpp != 24 && bpp != 32) return null
+        if (ncolors < 0 || ncolors > 65_536 || bpl <= 0) return null
         val off = headerSize + ncolors * 12
-        if (off < 0 || off.toLong() + bpl.toLong() * h > size.toLong()) return null
+        if (off < 0 || off.toLong() + bpl.toLong() * h > avail) return null
         return XwdHdr(leO == java.nio.ByteOrder.LITTLE_ENDIAN, w, h, off, bpl, bpp, depth, byteOrder)
     }
 
@@ -3586,12 +3696,20 @@ class DesktopService(
     /** Parse an XWD dump (xwd -root) into packed ARGB. Endian- and depth-
      *  agnostic (16/24/32 bpp, LSB/MSB); returns null on anything unexpected
      *  so the loop simply waits for the next mailbox drop. */
-    private fun decodeXwdToFrame(b: ByteArray): Triple<Int, Int, IntArray>? {
-        val hd = xwdHeaderOf(b) ?: return null
+    private fun decodeXwdToFrame(b: ByteArray, size: Int = b.size): Triple<Int, Int, IntArray>? {
+        val hd = xwdHeaderOf(b, size) ?: return null
         val w = hd.w; val h = hd.h; val off = hd.off; val bpl = hd.bpl; val bpp = hd.bpp
         var px = fbPx; if (px == null || px.size < w * h) { px = IntArray(w * h); fbPx = px }
         val lsb = hd.byteOrder == 0
         val step = bpp / 8
+        // v0.2.143: per-byte channel positions for 24/32 bpp TrueColor
+        // (red_mask 0xFF0000). LSBFirst: B,G,R[,X]. MSBFirst: [X,]R,G,B. The
+        // old `step - 2/3/4` arithmetic read the pad byte as red for 32-bpp
+        // MSB dumps and index -1 (a crash) for packed 24-bpp ones.
+        val ri = if (lsb) 2 else step - 3
+        val gi = if (lsb) 1 else step - 2
+        val bi = if (lsb) 0 else step - 1
+        val lut = X11Client.RGB565_TO_ARGB
         var y = 0
         while (y < h) {
             val row = off + y * bpl
@@ -3601,14 +3719,8 @@ class DesktopService(
                 px[y * w + x] = if (bpp == 16) {
                     val v = if (lsb) (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
                             else ((b[o].toInt() and 0xFF) shl 8) or (b[o + 1].toInt() and 0xFF)
-                    android.graphics.Color.rgb(
-                        ((v shr 11) and 0x1F) * 255 / 31,
-                        ((v shr 5) and 0x3F) * 255 / 63,
-                        (v and 0x1F) * 255 / 31)
+                    lut[v]
                 } else {
-                    val ri = if (lsb) step - 2 else 0      // BGRx / xRGB family
-                    val gi = if (lsb) step - 3 else 1
-                    val bi = if (lsb) step - 4 else 2
                     val r = b[o + ri].toInt() and 0xFF
                     val g = b[o + gi].toInt() and 0xFF
                     val bl = b[o + bi].toInt() and 0xFF
@@ -4938,13 +5050,24 @@ class DesktopService(
         synchronized(inputLock) { inputPending.clear() }
         runCatching { inputFifo?.close() }; inputFifo = null; inputFifoKey = null
         inputAgentUp = false; inputTransport = "down"
+        // v0.2.143: hand the sessions to the teardown coroutine as LOCALS. It
+        // used to read and null the fields when it ran, so a restart (stop()
+        // then startDesktop(), as the geometry fix and Settings do) could have
+        // its NEW xSession stopped and nulled by the old teardown. The capture
+        // loops are cancelled here too instead of being left to notice IDLE.
+        val xs = xSession; val cs = captureSession; val fm = fbMailSession
+        xSession = null; captureSession = null; fbMailSession = null
+        pumpedCaptureSession = null
+        runCatching { fbJob?.cancel() }; fbJob = null
+        runCatching { mailJob?.cancel() }; mailJob = null
+        runCatching { nativeJob?.cancel() }; nativeJob = null
+        state.value = State.IDLE
         scope.launch {
-            xSession?.stop(); captureSession?.stop()
-            runCatching { fbJob?.cancel() }; fbMailSession?.stop()
-            xSession = null; captureSession = null
+            runCatching { xs?.stop() }
+            runCatching { cs?.stop() }
+            runCatching { fm?.stop() }
             killDesktopGuests()   // v0.1.54: guests outlive session stop otherwise
         }
-        state.value = State.IDLE
     }
 }
 

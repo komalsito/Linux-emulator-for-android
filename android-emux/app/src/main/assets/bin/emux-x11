@@ -87,6 +87,17 @@ fi
 export HOME="${HOME:-/root}"
 export DISPLAY=:$DN
 export TMPDIR=/tmp
+# v0.2.143 FIREFOX UNDER PROOT, FOR EVERY LAUNCH PATH. proot cannot host
+# Firefox's seccomp sandboxes, so a sandboxed child dies on its first
+# filtered syscall. Only the emux-browser wrapper and its seeded launchers
+# set MOZ_DISABLE_CONTENT_SANDBOX; Xfce's own "Web Browser" panel button
+# (exo-open -> xfce4 helper -> plain `firefox`), xdg-open from any app and
+# a link clicked in a mail client all started Firefox WITHOUT it. Exported
+# here, every process of the session inherits it. The other sandboxes
+# (media plugins, remote data decoder = video/audio, socket, utility) use
+# the same seccomp mechanism; the crash reporter is one process fewer.
+export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
+  MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1
 # v0.1.79: PATH sanity. A session that starts mid-dpkg-transaction sources
 # /etc/profile while coreutils files are being swapped ("id: not found" in
 # the v0.1.78 pane) and can inherit a garbled PATH; pin the distro dirs.
@@ -660,6 +671,42 @@ XTAD
 # so the immediate, REST-pass, self-heal and main-tail launch sites ALL
 # fired under xfce. Skip the forced terminal when the requested WM is a
 # full session; the dock's Terminal icon opens one on demand.
+# v0.2.143 SESSION AUTOSTART DIET. Android 12+ SIGKILLs app child processes
+# past 32 in total (all apps), oldest first - and under proot every Linux
+# process counts. A full Xfce/MATE/LXQt session autostarts daemons that can
+# do nothing here (power manager, screen lockers, network/bluetooth/printer
+# applets, the accessibility bus, update notifiers, the snap agent of a
+# snap-less proot, indexers, polkit agents with no polkitd), each one a
+# process standing between the desktop and that limit. Disable exactly those,
+# per the XDG autostart spec (a same-named entry in ~/.config/autostart with
+# Hidden=true). Only entries the system actually ships are touched, a file
+# the user already has there is never overwritten, and ours carry
+# X-EmuX-Pruned so they can be told apart. Opt out (and undo): touch
+# ~/.config/emux/keep-session-autostart.
+prune_session_autostart() {
+  PSA_DIR="$HOME/.config/autostart"
+  if emux_keep session-autostart; then
+    for PSA_F in "$PSA_DIR"/*.desktop; do
+      [ -f "$PSA_F" ] && grep -q "^X-EmuX-Pruned=" "$PSA_F" 2>/dev/null && rm -f "$PSA_F"
+    done
+    return 0
+  fi
+  mkdir -p "$PSA_DIR" 2>/dev/null || return 0
+  PSA_DONE=""
+  for PSA_N in xfce4-power-manager mate-power-manager lxqt-powermanagement \
+               light-locker xfce4-screensaver xscreensaver mate-screensaver lxqt-xscreensaver-autostart \
+               at-spi-dbus-bus nm-applet blueman print-applet update-notifier snap-userd-autostart \
+               geoclue-demo-agent xiccd spice-vdagent org.gnome.Evolution-alarm-notify \
+               tracker-miner-fs-3 gnome-software-service \
+               polkit-gnome-authentication-agent-1 polkit-mate-authentication-agent-1; do
+    [ -f "/etc/xdg/autostart/$PSA_N.desktop" ] || continue
+    [ -e "$PSA_DIR/$PSA_N.desktop" ] && continue    # the user's own, or already ours
+    printf '[Desktop Entry]\nType=Application\nName=%s (disabled by EmuX)\nHidden=true\nX-EmuX-Pruned=v0.2.143\n' \
+      "$PSA_N" > "$PSA_DIR/$PSA_N.desktop" 2>/dev/null && PSA_DONE="$PSA_DONE $PSA_N"
+  done
+  [ -n "$PSA_DONE" ] && echo "emux-x11: session autostart diet - disabled:$PSA_DONE (touch ~/.config/emux/keep-session-autostart to keep them)" >&2
+  return 0
+}
 full_session_wm() {
   case "$1" in
     startxfce4|xfce4-session|gnome-session|gnome-shell|startlxqt|lxqt-session|lxsession|mate-session|mate-session-binary) return 0 ;;
@@ -804,6 +851,7 @@ OBDESK
         fi
         echo "emux-x11: MATE tuned for Xvfb (openbox WM, no required caja, compositor/screensaver/lock off)" >&2
       fi
+      prune_session_autostart   # v0.2.143: fewer processes under the Android 12+ limit
       echo "emux-x11: launching full session $WM_BIN (bus: ${DBUS_SESSION_BUS_ADDRESS:-none})" >&2
       nohup "$WM_BIN" >/tmp/wm.log 2>&1 </dev/null & ;;
     *)
@@ -1427,68 +1475,114 @@ for b in /opt/firefox/firefox /usr/local/bin/firefox firefox-esr chromium chromi
   case "$b" in
     *firefox*) [ -x "$HOME/.local/bin/emux-firefox-light" ] && "$HOME/.local/bin/emux-firefox-light" 2>/dev/null || true ;;
   esac
-  exec env MOZ_DISABLE_CONTENT_SANDBOX=1 "$b" "$@"
+  exec env MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
+    MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 "$b" "$@"
 done
 echo "emux-browser: no browser found - install one (apt install firefox-esr) or run emux-firefox-upgrade" >&2
 exit 1
 EMUXBR
   chmod +x "$HOME/.local/bin/emux-browser" 2>/dev/null
   # v0.2.142 FIREFOX LIGHT: seed ~/.local/bin/emux-firefox-light, which
-  # writes a low-memory user.js into every Firefox profile (2 content
-  # processes instead of 8, no crash session restore, tab unload on low
-  # memory). Firefox reads user.js at EVERY startup and applies it over
-  # prefs.js, so editing prefs.js is pointless - Firefox rewrites it.
-  # The helper runs at seed time (below) and at browser launch (from
-  # the emux-browser wrapper above), so profiles created since the last
-  # desktop start are covered too. A user.js WITHOUT our marker is the
-  # user's own - never touched. Opt out: touch
-  # ~/.config/emux/keep-firefox-prefs (same keep-* convention as the
-  # rice opt-outs, v0.2.85).
+  # writes a low-memory user.js into every Firefox profile. Firefox reads
+  # user.js at EVERY startup and applies it over prefs.js, so editing
+  # prefs.js is pointless - Firefox rewrites it. The helper runs at seed
+  # time (below) and at browser launch (from the emux-browser wrapper
+  # above), so profiles created since the last desktop start are covered
+  # too. A user.js WITHOUT our marker is the user's own - never touched.
+  # Opt out: touch ~/.config/emux/keep-firefox-prefs (same keep-*
+  # convention as the rice opt-outs, v0.2.85).
+  # v0.2.143 FEWER PROCESSES, AND FROM THE FIRST RUN: the desktop did not
+  # die of memory - Android 12+ kills app child processes past 32 in total
+  # (app/.../core/PhantomProcs.kt), oldest first, and every Firefox process
+  # counts. The prefs now cut Firefox to ~3 processes, and the same prefs
+  # are written as install-wide DEFAULTS (<firefox dir>/defaults/pref), so
+  # the very first launch - before any profile exists for user.js - is
+  # already light. Defaults never override what the user sets in
+  # about:config; user.js (existing profiles) still does.
   cat > "$HOME/.local/bin/emux-firefox-light" <<'EMUXFL'
 #!/bin/sh
-# emux-firefox-light (v0.2.142): seed EmuX's low-memory Firefox prefs.
-#   dom.ipc.processCount 8 -> 2: shared web content processes. Each one
-#     is ~100 MB; 8 of them is what spikes memory hard enough for the
-#     Android low-memory killer to take out Xvfb and kill the whole
-#     desktop (field 24 Nov 2026: opening Firefox did this EVERY time).
-#     2 keeps the browser usable with far less spike. Trade-off: less
-#     isolation - a content-process crash takes more tabs with it.
-#   dom.ipc.processCount.webIsolated 4 -> 1: Fission's per-site isolated
-#     processes. Mozilla's own low-RAM guidance is 1 here. Same trade-off.
-#   browser.sessionstore.resume_from_crash true -> false: after every
-#     crash Firefox restored the previous session, so the tab set (and
-#     the memory spike) grew after every crash until it failed every
-#     time. Manual History > Restore Previous Session still works.
-#   browser.tabs.unloadOnLowMemory true: pin on Firefox's own tab
-#     unloading (default since Fx93) so background tabs are shed when
-#     memory runs low instead of the whole browser dying.
+# emux-firefox-light (v0.2.143): seed EmuX's Firefox prefs for proot.
+#   Fewer processes - Android 12+ kills app child processes past 32 in
+#   total (all apps), oldest first: Xvfb and the desktop session go first.
+#     dom.ipc.processCount 1, dom.ipc.processCount.webIsolated 1,
+#     fission.autostart false: one shared web-content process instead of
+#       up to 8 plus one per site. Trade-off: a content crash takes every
+#       tab with it, and sites are not isolated from each other.
+#     dom.ipc.processPrelaunch.enabled false: no spare process kept warm.
+#     separatePrivilegedContentProcess / ...MozillaWebContentProcess false:
+#       new-tab and Mozilla pages share the content process.
+#     network.process.enabled false, dom.ipc.forkserver.enable false: no
+#       socket process, no fork server.
+#   security.sandbox.content.level 0: proot cannot host the seccomp content
+#     sandbox (same as MOZ_DISABLE_CONTENT_SANDBOX=1, but for every launch
+#     path, including ones that do not go through emux-browser).
+#   gfx.webrender.software true, media.hardware-video-decoding.enabled
+#     false: no GPU under Xvfb - skip the GL probing and its threads.
+#   browser.sessionstore.resume_from_crash false: after every crash Firefox
+#     restored the previous session, so the tab set grew after every crash
+#     until it failed every time. History > Restore Previous Session still
+#     works.
+#   browser.tabs.unloadOnLowMemory true: shed background tabs before the
+#     whole browser dies.
+emux_prefs() {
+  # $1 = user_pref | pref
+  for kv in \
+    'dom.ipc.processCount|1' \
+    'dom.ipc.processCount.webIsolated|1' \
+    'fission.autostart|false' \
+    'dom.ipc.processPrelaunch.enabled|false' \
+    'browser.tabs.remote.separatePrivilegedContentProcess|false' \
+    'browser.tabs.remote.separatePrivilegedMozillaWebContentProcess|false' \
+    'network.process.enabled|false' \
+    'dom.ipc.forkserver.enable|false' \
+    'security.sandbox.content.level|0' \
+    'gfx.webrender.software|true' \
+    'media.hardware-video-decoding.enabled|false' \
+    'browser.sessionstore.resume_from_crash|false' \
+    'browser.tabs.unloadOnLowMemory|true'; do
+    echo "$1(\"${kv%%|*}\", ${kv#*|});"
+  done
+}
+write_if_changed() {
+  # $1 = target file, content on stdin. Rewrites only when it differs, so
+  # the launch-time call is nearly free once seeded.
+  cat > "$1.emux-tmp" || { rm -f "$1.emux-tmp" 2>/dev/null; return 1; }
+  if cmp -s "$1.emux-tmp" "$1" 2>/dev/null; then
+    rm -f "$1.emux-tmp" 2>/dev/null
+  else
+    mv -f "$1.emux-tmp" "$1" 2>/dev/null && echo "emux-firefox-light: seeded $1" >&2
+  fi
+}
 seed_one() {
-  # $1 = profile dir. Never touch a user.js that is not ours: only a
-  # file whose first line is our marker is (re)written; anything else
-  # is the user's own. Rewrite only when the content differs, so the
-  # launch-time call is nearly free once seeded.
+  # $1 = profile dir. Never touch a user.js that is not ours: only a file
+  # whose first line is our marker (any EmuX version) is (re)written.
   UJS="$1/user.js"
-  if [ -f "$UJS" ] && ! grep -q "^// emux-firefox-light v0.2.142" "$UJS" 2>/dev/null; then
+  if [ -f "$UJS" ] && ! grep -q "^// emux-firefox-light v" "$UJS" 2>/dev/null; then
     echo "emux-firefox-light: $UJS is yours, leaving it alone" >&2
     return 0
   fi
-  cat > "$UJS.emux-tmp" <<'EOF'
-// emux-firefox-light v0.2.142 - EmuX low-memory Firefox defaults.
-// Firefox reads this file at every startup. Delete it to go back to
-// stock Firefox prefs (or touch ~/.config/emux/keep-firefox-prefs to
-// stop EmuX re-seeding it). See emux-firefox-light for what each does.
-user_pref("dom.ipc.processCount", 2);
-user_pref("dom.ipc.processCount.webIsolated", 1);
-user_pref("browser.sessionstore.resume_from_crash", false);
-user_pref("browser.tabs.unloadOnLowMemory", true);
-EOF
-  if cmp -s "$UJS.emux-tmp" "$UJS" 2>/dev/null; then
-    rm -f "$UJS.emux-tmp" 2>/dev/null
-  else
-    mv -f "$UJS.emux-tmp" "$UJS" 2>/dev/null && echo "emux-firefox-light: seeded $UJS" >&2
-  fi
+  { echo "// emux-firefox-light v0.2.143 - EmuX Firefox defaults for proot."
+    echo "// Firefox reads this file at every startup. Delete it to go back to"
+    echo "// stock Firefox prefs (or touch ~/.config/emux/keep-firefox-prefs to"
+    echo "// stop EmuX re-seeding it). See emux-firefox-light for what each does."
+    emux_prefs user_pref
+  } | write_if_changed "$UJS"
+}
+seed_defaults() {
+  # Install-wide defaults: every *.js in <firefox dir>/defaults/pref is read
+  # as default prefs by every profile, including a brand-new one.
+  for D in /opt/firefox /usr/lib/firefox /usr/lib/firefox-esr /usr/lib64/firefox \
+           /usr/lib64/firefox-esr; do
+    [ -f "$D/omni.ja" ] || continue
+    mkdir -p "$D/defaults/pref" 2>/dev/null || continue
+    { echo "// emux-firefox-light v0.2.143 - EmuX defaults for Firefox under proot."
+      echo "// Remove this file (or touch ~/.config/emux/keep-firefox-prefs) for stock defaults."
+      emux_prefs pref
+    } | write_if_changed "$D/defaults/pref/emux-proot.js"
+  done
 }
 [ -e "$HOME/.config/emux/keep-firefox-prefs" ] && exit 0
+seed_defaults
 FFDIR="$HOME/.mozilla/firefox"
 [ -d "$FFDIR" ] || exit 0
 # Profiles: Path= entries in profiles.ini (relative to $FFDIR unless
@@ -3186,7 +3280,11 @@ else
   DFORM="127.0.0.1:$DN"
   if [ -e /tmp/.X11-unix/X$DN ]; then DFORM=":$DN"; fi
   if mkdir -p /etc/profile.d 2>/dev/null; then
-    echo "export DISPLAY=$DFORM" > /etc/profile.d/emux-display.sh 2>/dev/null &&
+    # v0.2.143: plus the Firefox-under-proot sandbox switches (see the
+    # export near the top), so `firefox` typed in the Terminal tab works too.
+    { echo "export DISPLAY=$DFORM"
+      echo "export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1"
+    } > /etc/profile.d/emux-display.sh 2>/dev/null &&
       echo "emux-x11: terminal hint -> /etc/profile.d/emux-display.sh (DISPLAY=$DFORM)" >&2
   fi
   # v0.2.13: a tcp-only server (no unix socket) is NOT reachable as ":N"

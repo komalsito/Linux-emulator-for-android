@@ -97,6 +97,14 @@
         app:title="Restart desktop now"
         app:summary="Applies the capture quality immediately. Restarting ends the X session, so open windows are lost - the Linux terminal is not affected." />
 
+    <!-- v0.2.143: Android 12+ kills app child processes past 32 in total -
+         the reason opening Firefox killed the desktop. The summary is
+         replaced with the live status in SettingsActivity. -->
+    <Preference
+        app:key="phantom_limit"
+        app:title="Android child-process limit"
+        app:summary="Android 12 and newer can kill the desktop when too many Linux programs run (for example Firefox). Tap for the one-time fix." />
+
     <!-- v0.2.85: external mouse / trackpad. These take effect on the next
          scroll gesture (read live), no desktop restart needed. -->
     <ListPreference

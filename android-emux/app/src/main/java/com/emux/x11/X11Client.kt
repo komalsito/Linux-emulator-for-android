@@ -491,7 +491,13 @@ class X11Client(
 
     // ======================================================== request plumbing
     private fun rawWrite(bytes: ByteArray) {
-        synchronized(writeLock) { outp!!.write(bytes); outp!!.flush() }
+        // v0.2.143: close() nulls the streams from another thread; a KotlinNPE
+        // here escaped every `catch (IOException)` and killed the caller's
+        // thread. A closed connection is an I/O failure - say so as one.
+        synchronized(writeLock) {
+            val o = outp ?: throw IOException("X11 connection closed")
+            o.write(bytes); o.flush()
+        }
     }
 
     private fun buildRequest(opcode: Int, minor: Int, body: ByteArray): ByteArray {
@@ -548,8 +554,10 @@ class X11Client(
         applyTimeout(timeoutMs)
         return try {
             synchronized(readLock) {
+                // v0.2.143: see rawWrite - closed is EOF, never an NPE.
+                val ins = inp ?: throw IOException("X11 connection closed")
                 val head = ByteArray(32)
-                inp!!.readFully(head)
+                ins.readFully(head)
                 lastTailLen = 0
                 when (head[0].toInt()) {
                     // Only REPLY packets carry a variable-length tail: in an
@@ -560,14 +568,14 @@ class X11Client(
                         val units = ByteBuffer.wrap(head, 4, 4).order(order).int
                         if (units <= 0) head
                         else if (tailBuf != null && tailBuf.size >= units * 4) {
-                            inp!!.readFully(tailBuf, 0, units * 4)
+                            ins.readFully(tailBuf, 0, units * 4)
                             lastTailLen = units * 4
                             head
-                        } else { val e = ByteArray(units * 4); inp!!.readFully(e); head + e }
+                        } else { val e = ByteArray(units * 4); ins.readFully(e); head + e }
                     }
                     PKT_GENERIC_EVENT -> {
                         val units = ByteBuffer.wrap(head, 4, 4).order(order).int
-                        if (units > 0) { val e = ByteArray(units * 4); inp!!.readFully(e); head + e }
+                        if (units > 0) { val e = ByteArray(units * 4); ins.readFully(e); head + e }
                         else head
                     }
                     PKT_ERROR -> {

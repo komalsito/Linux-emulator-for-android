@@ -782,13 +782,17 @@ class DesktopView(ctx: Context, attrs: AttributeSet? = null) : View(ctx, attrs) 
         cursorPath.lineTo(vx + 5.8f * u, vy + 9.6f * u)
         cursorPath.lineTo(vx + 10.4f * u, vy + 9.6f * u)
         cursorPath.close()
-        canvas.drawPath(cursorPath, Paint().apply {
-            style = Paint.Style.FILL; color = Color.WHITE; isAntiAlias = true
-        })
-        canvas.drawPath(cursorPath, Paint().apply {
-            style = Paint.Style.STROKE; strokeWidth = 1.4f * u
-            color = Color.argb(0xE0, 0x10, 0x14, 0x1A); isAntiAlias = true
-        })
+        // v0.2.143: reused paints - this runs on EVERY frame, and two fresh
+        // Paint objects per draw at 30-60 fps was steady garbage for the GC.
+        canvas.drawPath(cursorPath, cursorFill)
+        cursorStroke.strokeWidth = 1.4f * u
+        canvas.drawPath(cursorPath, cursorStroke)
+    }
+    private val cursorFill = Paint().apply {
+        style = Paint.Style.FILL; color = Color.WHITE; isAntiAlias = true
+    }
+    private val cursorStroke = Paint().apply {
+        style = Paint.Style.STROKE; color = Color.argb(0xE0, 0x10, 0x14, 0x1A); isAntiAlias = true
     }
 
     /**

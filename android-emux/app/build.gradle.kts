@@ -639,8 +639,26 @@ android {
         // capture retries the map (bounded, 2 tries) instead of staying
         // on GetImage for the rest of the connection. ENV_VERSION 111
         // re-seeds emux-x11.
-        versionCode = 242
-        versionName = "0.2.142"
+        // v0.2.143 vc243: FIREFOX + STARTUP AUDIT. 1. The desktop was not
+        // dying of memory: Android 12+'s phantom process killer SIGKILLs
+        // app child processes past 32 (all apps combined), oldest first -
+        // Xvfb and the session go first when Firefox adds ~10. New
+        // core/PhantomProcs + Settings "Android child-process limit"
+        // (status, adb/developer-option fix, root apply) and a toast when
+        // a desktop dies that way; Firefox cut to ~3 processes from its
+        // FIRST run (install-wide default prefs + user.js); sandbox env
+        // exported session-wide; useless session autostarts disabled.
+        // 2. Every respawned X session now has a death watcher (only the
+        // first one did). 3. GREEN-THEN-BLACK startup: the mailbox reader
+        // picked the bitmap format from the native depth (still 565 on a
+        // first open), then native swapped in a blank ARGB bitmap; the
+        // source's own depth decides now and both share one diff mirror.
+        // 4. The -fbdir zero-copy map NEVER opened (header-endian check +
+        // 64 KB extent check), so every damage band crossed the proot
+        // socket; fixed. 5. stop() no longer races a restart; uncaught
+        // desktop coroutine errors no longer kill the app. ENV_VERSION 112.
+        versionCode = 243
+        versionName = "0.2.143"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

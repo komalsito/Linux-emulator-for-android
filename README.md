@@ -59,6 +59,26 @@ card, and your choice about the bar is remembered after that.
 keyboard and the desktop receives Ctrl+C. The chip lights up while armed and
 clears itself after the next key, so a modifier can never get stuck down.
 
+## If opening Firefox (or any big app) kills the desktop (Android 12+)
+
+Android 12 and newer kill the child processes apps start once there are more
+than **32 of them across all apps**, oldest first, even for the app you are
+using. Every Linux process EmuX runs counts, so a full desktop plus Firefox
+goes past the limit and Android kills the X server and the desktop session.
+EmuX cannot lift this limit itself; do it once:
+
+- **Android 14+:** Settings → System → Developer options → turn on
+  **Disable child process restrictions**.
+- **Android 12L / 13:** `adb shell "settings put global settings_enable_monitor_phantom_procs false"`
+- **Android 12:** `adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent"`
+  then `adb shell "/system/bin/device_config put activity_manager max_phantom_processes 2147483647"`
+
+EmuX Settings → **Android child-process limit** shows whether the limit is on,
+copies the right command, and applies it for you on a rooted device. Since
+v0.2.143 Firefox also runs with ~3 processes instead of 8–12 and desktop
+sessions skip autostart daemons that cannot work under proot. Details:
+`android-emux/docs/FIREFOX_PHANTOM_KILLER_AND_STARTUP_TINT_v0.2.143.md`.
+
 ## If the desktop is black
 
 Run this inside the Linux terminal (Terminal tab, or any shell in the distro):

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceFragmentCompat
+import kotlinx.coroutines.launch
 
 /**
  * v0.1.6 CRASH FIX #3 (the one Robolectric could never see):
@@ -454,6 +455,17 @@ class SettingsActivity : AppCompatActivity() {
                     activity?.onBackPressedDispatcher?.onBackPressed()
                     true
                 }
+            // v0.2.143: Android child-process limit - live status + fix.
+            findPreference<androidx.preference.Preference>("phantom_limit")?.apply {
+                summary = runCatching {
+                    com.emux.core.PhantomProcs.statusLine(requireContext().applicationContext) +
+                        " - tap for the fix"
+                }.getOrDefault(summary?.toString() ?: "")
+                setOnPreferenceClickListener {
+                    activity?.let { showPhantomLimitDialog(it) }
+                    true
+                }
+            }
             // v0.2.138 SETTINGS-WM FIX: validate Desktop picks against the
             // ACTIVE rootfs. The guest launcher no longer silently substitutes
             // openbox (see assets/bin/emux-x11 start_wm), so rejecting a pick
@@ -594,6 +606,17 @@ class SettingsActivity : AppCompatActivity() {
                         "Restarting the desktop… (open windows will close)",
                         android.widget.Toast.LENGTH_LONG).show()
                     activity?.onBackPressedDispatcher?.onBackPressed()
+                    true
+                }
+            })
+            // v0.2.143: mirrors the XML tier's phantom_limit row.
+            screen.addPreference(androidx.preference.Preference(ctx).apply {
+                key = "phantom_limit"; title = "Android child-process limit"
+                summary = runCatching {
+                    com.emux.core.PhantomProcs.statusLine(ctx.applicationContext) + " - tap for the fix"
+                }.getOrDefault("Android 12+ can kill the desktop when too many Linux programs run. Tap for the fix.")
+                setOnPreferenceClickListener {
+                    activity?.let { showPhantomLimitDialog(it) }
                     true
                 }
             })
@@ -808,6 +831,67 @@ internal fun resetRootfs(activity: android.app.Activity) {
     }
 }
 
+
+/**
+ * v0.2.143: Android 12+ child-process limit (see core/PhantomProcs) - live
+ * status, the one-time fix for this Android version, and a root shortcut.
+ * Framework dialog on an Activity context, like resetRootfs.
+ */
+internal fun showPhantomLimitDialog(activity: android.app.Activity) {
+    val app = activity.applicationContext
+    runCatching {
+        val pp = com.emux.core.PhantomProcs
+        val hasSu = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug/bin/su")
+            .any { java.io.File(it).canExecute() }
+        val b = android.app.AlertDialog.Builder(activity,
+            android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Android child-process limit")
+            .setMessage(pp.statusLine(app) + "\n\n" + pp.advice())
+            .setPositiveButton("Copy adb command") { _, _ ->
+                runCatching {
+                    val cm = app.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                        as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("adb", pp.adbCommands()))
+                    android.widget.Toast.makeText(app, "adb command copied",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Close", null)
+        if (hasSu) {
+            b.setNeutralButton("Apply with root") { _, _ ->
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    val ok = runCatching {
+                        val rm = com.emux.core.RootManager(app)
+                        rm.detect()
+                        pp.disableWithRoot(rm)
+                    }.getOrDefault(false)
+                    activity.runOnUiThread {
+                        android.widget.Toast.makeText(app,
+                            if (ok) "Child-process limit lifted - restart the desktop"
+                            else "Root did not apply it - use the adb command instead",
+                            android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        } else if (android.os.Build.VERSION.SDK_INT >= 34) {
+            b.setNeutralButton("Developer options") { _, _ ->
+                runCatching {
+                    activity.startActivity(android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                }.onFailure {
+                    android.widget.Toast.makeText(app,
+                        "Turn on Developer options first (tap Build number 7 times)",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        b.show()
+    }.onFailure { t ->
+        com.emux.EmuXLog.e("child-process limit dialog failed", t)
+        android.widget.Toast.makeText(app, "Could not open this setting",
+            android.widget.Toast.LENGTH_LONG).show()
+    }
+}
 
 /**
  * v0.2.138 SETTINGS-WM FIX: an explicit Desktop pick that is not installed in
